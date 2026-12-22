@@ -2,9 +2,10 @@
 
     uv run python -m app.cli preview https://github.com/owner/repo [--branch B] [--subdir D]
 
-``preview`` runs ingestion up to the GitIngest digest (validation, GitHub metadata, ref
-resolution, safe checkout, digest) without touching the database, then audits the digest
-against the checkout on disk.
+``preview`` runs ingestion up to chunking (validation, GitHub metadata, ref resolution,
+safe checkout, GitIngest digest, parsing, chunking, code graph) without touching the
+database or the vector store. It audits the digest against the checkout on disk and checks
+the chunk invariants, and exits non-zero if any check fails.
 """
 
 from __future__ import annotations
@@ -19,9 +20,10 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from app.core.config import get_settings
+from app.core.config import ChunkingSettings, get_settings
 from app.core.exceptions import AppError
 from app.core.logging import configure_logging
+from app.ingestion.chunker import Chunker
 from app.ingestion.git_workspace import GitRunner, Workspace, checkout, ls_remote
 from app.ingestion.github_client import (
     GitHubClient,
@@ -31,7 +33,9 @@ from app.ingestion.github_client import (
     resolve_ref,
 )
 from app.ingestion.gitingest_service import DigestResult, GitIngestService
+from app.ingestion.graph import build_graph, go_module_paths, graph_stats
 from app.ingestion.languages import FileCategory, classify_file, detect_language
+from app.ingestion.parser import parse_source
 
 _LOCK_FILE_NAMES = {
     "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb", "poetry.lock",
@@ -79,6 +83,8 @@ async def _preview(url: str, branch: str | None, subdir: str | None) -> dict[str
         )
         timed("digest", started)
         audit = await asyncio.to_thread(_audit, workspace, digest, service, subdirectory)
+    structure, chunk_checks = await asyncio.to_thread(_structure, digest, settings.chunking)
+    audit["checks"].extend(chunk_checks)
 
     return {
         "repository": metadata.full_name,
@@ -97,6 +103,7 @@ async def _preview(url: str, branch: str | None, subdir: str | None) -> dict[str
         "skipped_by_reason": digest.skipped_by_reason(),
         "corrections": digest.corrections,
         "timings_s": timings,
+        "structure": structure,
         "audit": audit,
     }
 
@@ -174,6 +181,67 @@ def _audit(workspace: Workspace, digest: DigestResult, service: GitIngestService
     }
 
 
+def _structure(digest: DigestResult, settings: ChunkingSettings) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Parse, chunk and graph the digest: statistics, and the chunk invariant checks."""
+    timings: dict[str, float] = {}
+    started = time.perf_counter()
+    parsed = {f.path: parse_source(f.text, detect_language(f.path)) for f in digest.files}
+    timings["parse"] = round(time.perf_counter() - started, 2)
+
+    started = time.perf_counter()
+    chunker = Chunker(settings)
+    chunk_types: Counter[str] = Counter()
+    tokens: list[int] = []
+    mismatched: list[dict[str, Any]] = []
+    uncovered: list[dict[str, Any]] = []
+    oversized: list[dict[str, Any]] = []
+    for source in digest.files:
+        chunks = chunker.chunk_file(source.path, source.text, detect_language(source.path), parsed[source.path])
+        lines = source.text.split("\n")
+        if source.text.endswith("\n"):
+            lines.pop()
+        covered: set[int] = set()
+        for chunk in chunks:
+            chunk_types[str(chunk.chunk_type)] += 1
+            tokens.append(chunk.token_count)
+            where = {"path": source.path, "lines": [chunk.start_line, chunk.end_line]}
+            if chunk.text != "\n".join(lines[chunk.start_line - 1:chunk.end_line]):
+                mismatched.append(where)
+            if chunk.token_count > settings.max_tokens and chunk.start_line != chunk.end_line:
+                oversized.append({**where, "tokens": chunk.token_count})
+            covered.update(range(chunk.start_line, chunk.end_line + 1))
+        gap = next((n for n, line in enumerate(lines, start=1) if line.strip() and n not in covered), None)
+        if gap is not None:
+            uncovered.append({"path": source.path, "line": gap})
+    timings["chunk"] = round(time.perf_counter() - started, 2)
+
+    started = time.perf_counter()
+    edges = build_graph(parsed, go_module_paths((f.path, f.text) for f in digest.files))
+    timings["graph"] = round(time.perf_counter() - started, 2)
+
+    ordered = sorted(tokens)
+    stats = {
+        "parsed_files": sum(p.supported for p in parsed.values()),
+        "files_with_syntax_errors": sorted(path for path, p in parsed.items() if p.has_errors)[:20],
+        "symbols_by_kind": dict(Counter(str(s.kind) for p in parsed.values() for s in p.symbols).most_common()),
+        "routes": sum(len(p.routes) for p in parsed.values()),
+        "file_tags": dict(Counter(tag for p in parsed.values() for tag in p.tags)),
+        "chunks": len(tokens),
+        "chunk_types": dict(chunk_types.most_common()),
+        "chunk_tokens": {"p50": ordered[len(ordered) // 2], "p90": ordered[int(len(ordered) * 0.9)],
+                         "max": ordered[-1]} if ordered else {},
+        "graph": graph_stats(edges),
+        "timings_s": timings,
+    }
+    checks = [
+        {"name": "chunk text equals its source lines", "passed": not mismatched, "mismatches": mismatched[:20]},
+        {"name": "every non-blank line is in a chunk", "passed": not uncovered, "uncovered": uncovered[:20]},
+        {"name": f"chunks fit {settings.max_tokens} tokens unless they are a single line", "passed": not oversized,
+         "oversized": oversized[:20]},
+    ]
+    return stats, checks
+
+
 def _print_report(report: dict[str, Any]) -> None:
     print(f"\n{report['repository']} @ {report['ref']} ({report['ref_type']}) commit {report['commit'][:12]}")
     if report["description"]:
@@ -188,6 +256,15 @@ def _print_report(report: dict[str, Any]) -> None:
     for path in report["audit"]["kept_manifest_and_infra_files"]:
         print(f"    - {path}")
     print(f"  timings (s): {report['timings_s']}")
+    structure = report["structure"]
+    print(f"\n  parsing: {structure['parsed_files']} files with a grammar, "
+          f"{len(structure['files_with_syntax_errors'])} with syntax errors, {structure['routes']} HTTP routes")
+    print(f"    symbols: {structure['symbols_by_kind']}")
+    print(f"    file tags: {structure['file_tags']}")
+    print(f"  chunks: {structure['chunks']} {structure['chunk_types']}")
+    print(f"    tokens: {structure['chunk_tokens']}")
+    print(f"  code graph (edges by resolution): {structure['graph']}")
+    print(f"  timings (s): {structure['timings_s']}")
     print("\n  audit:")
     for check in report["audit"]["checks"]:
         status = "PASS" if check["passed"] else "FAIL"

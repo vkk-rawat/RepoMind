@@ -8,7 +8,7 @@ RepoMind is being built in ten phases. This README describes only what works tod
 | Phase | Scope | State |
 |---|---|---|
 | 1 | Repository ingestion and GitIngest integration | Done |
-| 2 | Syntax-aware parsing and semantic chunking | Not started |
+| 2 | Syntax-aware parsing and semantic chunking | Done |
 | 3 | Embeddings, Qdrant indexing, incremental indexing, background worker | Not started |
 | 4 | Semantic retrieval and metadata filtering | Not started |
 | 5 | Hybrid retrieval (BM25 + dense, RRF) and reranking | Not started |
@@ -18,9 +18,18 @@ RepoMind is being built in ten phases. This README describes only what works tod
 | 9 | Evaluation and observability | Not started |
 | 10 | Tests, documentation and deployment | Not started |
 
-What exists now: GitHub URL validation, repository metadata from the GitHub API, a
-hardened shallow checkout, and a GitIngest digest that produces exact per-file text with a
-report of every skipped file. See [docs/ingestion-pipeline.md](docs/ingestion-pipeline.md).
+What exists now:
+- GitHub URL validation, repository metadata from the GitHub API and a hardened shallow
+  checkout.
+- A GitIngest digest that produces exact per-file text, with a report of every skipped file.
+- tree-sitter parsing for Python, JavaScript, TypeScript, Go, Java and Rust: definitions,
+  imports, calls, base types and HTTP routes.
+- Structure-aware chunking with line-exact ranges and the full metadata payload.
+- A code graph of imports, calls, inheritance and routes, with each edge labelled by how
+  it was resolved.
+
+Nothing is embedded or stored in a vector index yet; that is Phase 3. See
+[docs/ingestion-pipeline.md](docs/ingestion-pipeline.md).
 
 ## Requirements
 
@@ -61,8 +70,9 @@ uv run python -m app.cli preview https://github.com/fastapi/full-stack-fastapi-t
 uv run python -m app.cli preview https://github.com/owner/repo/tree/main/src --report preview.json
 ```
 
-It prints the commit, included and skipped files by reason, file categories, languages
-and timings, then audits the digest against the checkout on disk.
+It prints the commit, included and skipped files by reason, file categories, languages,
+parsed symbols and routes, chunk types and sizes, code-graph edges and timings. Then it
+audits the digest against the checkout on disk and checks the chunk invariants.
 
 ## Tests
 
@@ -84,7 +94,8 @@ backend/
   app/
     core/         settings, logging, error types
     database/     SQLAlchemy models and session factory
-    ingestion/    URL validation and GitHub client, safe checkout, GitIngest adapter, languages
+    ingestion/    GitHub client, safe checkout, GitIngest adapter, languages, parser,
+                  chunker, chunk metadata, code graph
     cli.py        admin CLI (preview)
   alembic/        migrations
   tests/          unit/ and integration/

@@ -1,8 +1,8 @@
 """SQLAlchemy models for application metadata.
 
 Chunk text and vectors live in Qdrant. PostgreSQL holds repositories, ingestion jobs,
-per-file index state (for incremental indexing and the explorer), and later the code
-graph and conversations.
+per-file index state (for incremental indexing and the explorer), the code graph, and
+later conversations.
 """
 
 from __future__ import annotations
@@ -12,7 +12,20 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, func
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Identity,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -130,4 +143,54 @@ class IndexedFile(Base):
     line_numbers_exact: Mapped[bool] = mapped_column(Boolean, default=True)
     chunk_count: Mapped[int] = mapped_column(Integer, default=0)
     symbol_count: Mapped[int] = mapped_column(Integer, default=0)
+    # Parser tags: "database" (imports a database library), "http_routes" (registers routes).
+    tags: Mapped[list[str]] = mapped_column(JSONB, default=list, server_default=text("'[]'::jsonb"))
     indexed_at: Mapped[datetime] = _now_column()
+
+
+class CodeSymbol(Base):
+    """A definition found by the parser. Rebuilt for the whole repository by each indexing run."""
+
+    __tablename__ = "code_symbols"
+    __table_args__ = (
+        Index("ix_code_symbols_repository_name", "repository_id", "name"),
+        Index("ix_code_symbols_repository_file", "repository_id", "file_path"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    repository_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("repositories.id", ondelete="CASCADE"))
+    file_path: Mapped[str] = mapped_column(Text)
+    name: Mapped[str] = mapped_column(Text)
+    qualified_name: Mapped[str] = mapped_column(Text)
+    kind: Mapped[str] = mapped_column(String(16))
+    language: Mapped[str] = mapped_column(String(32))
+    start_line: Mapped[int] = mapped_column(Integer)
+    end_line: Mapped[int] = mapped_column(Integer)
+    parent: Mapped[str | None] = mapped_column(Text)
+    signature: Mapped[str] = mapped_column(Text, default="")
+
+
+class CodeEdge(Base):
+    """An import, call, inheritance or route relationship (see app/ingestion/graph.py).
+
+    ``resolution`` says how the target was found; NULL means unresolved (usually a library).
+    """
+
+    __tablename__ = "code_edges"
+    __table_args__ = (
+        Index("ix_code_edges_source", "repository_id", "source_path", "source_symbol"),
+        Index("ix_code_edges_target", "repository_id", "target_path", "target_symbol"),
+        Index("ix_code_edges_kind", "repository_id", "kind"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    repository_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("repositories.id", ondelete="CASCADE"))
+    kind: Mapped[str] = mapped_column(String(16))
+    source_path: Mapped[str] = mapped_column(Text)
+    source_symbol: Mapped[str | None] = mapped_column(Text)
+    line: Mapped[int] = mapped_column(Integer)
+    target: Mapped[str] = mapped_column(Text)
+    target_path: Mapped[str | None] = mapped_column(Text)
+    target_symbol: Mapped[str | None] = mapped_column(Text)
+    resolution: Mapped[str | None] = mapped_column(String(16))
+    detail: Mapped[str | None] = mapped_column(Text)

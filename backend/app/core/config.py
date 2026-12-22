@@ -12,7 +12,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
@@ -148,6 +148,22 @@ class IngestionSettings(BaseSettings):
         return [*self.exclude_patterns, *self.extra_exclude_patterns]
 
 
+class ChunkingSettings(BaseSettings):
+    model_config = _settings_config("CHUNK_")
+
+    # Sizes in tokens of the tiktoken encoding below.
+    target_tokens: int = Field(default=800, ge=50)
+    max_tokens: int = Field(default=1200, ge=50)
+    overlap_tokens: int = Field(default=100, ge=0)
+    tokenizer: str = "cl100k_base"
+
+    @model_validator(mode="after")
+    def _check_sizes(self) -> ChunkingSettings:
+        if not self.overlap_tokens < self.target_tokens <= self.max_tokens:
+            raise ValueError("chunk sizes must satisfy overlap_tokens < target_tokens <= max_tokens")
+        return self
+
+
 class Settings(BaseSettings):
     model_config = _settings_config("")
 
@@ -155,6 +171,7 @@ class Settings(BaseSettings):
     database: DatabaseSettings = Field(default_factory=DatabaseSettings)
     github: GitHubSettings = Field(default_factory=GitHubSettings)
     ingestion: IngestionSettings = Field(default_factory=IngestionSettings)
+    chunking: ChunkingSettings = Field(default_factory=ChunkingSettings)
 
 
 @lru_cache

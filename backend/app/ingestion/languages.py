@@ -21,9 +21,6 @@ class FileCategory(StrEnum):
     OTHER = "other"
 
 
-# Languages with a tree-sitter grammar installed (syntax-aware chunking).
-TREE_SITTER_LANGUAGES = frozenset({"python", "javascript", "typescript", "tsx", "go", "java", "rust"})
-
 _EXTENSION_LANGUAGE: dict[str, str] = {
     ".py": "python", ".pyi": "python", ".pyw": "python",
     ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript", ".jsx": "javascript",
