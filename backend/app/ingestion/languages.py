@@ -1,7 +1,7 @@
 """Programming-language detection and file categories.
 
-The category drives chunking and lets retrieval tell source code apart from tests, docs,
-configuration, infrastructure and dependency manifests.
+The language drives parsing and chunking. The category is chunk metadata: it lets retrieval
+tell source code apart from tests, docs, configuration, infrastructure and dependency manifests.
 """
 
 from __future__ import annotations
@@ -149,7 +149,9 @@ def classify_file(path: str, language: str | None = None) -> FileCategory:
         return FileCategory.TEST
 
     # Dotfiles (.python-version, .nvmrc) are configuration even when they're plain text.
-    if name.split(".", 1)[0] in _DOC_NAMES or (is_doc and not name.startswith(".")):
+    # The doc-name rule (LICENSE.apache) applies only to files that aren't code: security.py is source.
+    doc_named = language == "unknown" and name.split(".", 1)[0] in _DOC_NAMES
+    if doc_named or (is_doc and not name.startswith(".")):
         return FileCategory.DOCS
     if is_config or name.startswith(".") or ".config." in name:
         return FileCategory.CONFIG

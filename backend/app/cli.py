@@ -1,11 +1,18 @@
 """RepoMind admin CLI.
 
     uv run python -m app.cli preview https://github.com/owner/repo [--branch B] [--subdir D]
+    uv run python -m app.cli index https://github.com/owner/repo [--branch B] [--subdir D]
+                                   [--full] [--inline | --wait]
 
 ``preview`` runs ingestion up to chunking (validation, GitHub metadata, ref resolution,
 safe checkout, GitIngest digest, parsing, chunking, code graph) without touching the
 database or the vector store. It audits the digest against the checkout on disk and checks
 the chunk invariants, and exits non-zero if any check fails.
+
+``index`` registers the repository (once) and queues an indexing job: the first one indexes
+everything, later ones only what changed, and ``--full`` re-chunks and re-embeds every
+file. The job goes to the Celery worker; ``--wait`` follows it until it finishes, and
+``--inline`` runs it in this process instead (no worker needed).
 """
 
 from __future__ import annotations
@@ -20,9 +27,14 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
 from app.core.config import ChunkingSettings, get_settings
 from app.core.exceptions import AppError
 from app.core.logging import configure_logging
+from app.database import crud
+from app.database.models import JobStatus
+from app.database.session import create_engine, create_session_factory
 from app.ingestion.chunker import Chunker
 from app.ingestion.git_workspace import GitRunner, Workspace, checkout, ls_remote
 from app.ingestion.github_client import (
@@ -36,6 +48,7 @@ from app.ingestion.gitingest_service import DigestResult, GitIngestService
 from app.ingestion.graph import build_graph, go_module_paths, graph_stats
 from app.ingestion.languages import FileCategory, classify_file, detect_language
 from app.ingestion.parser import parse_source
+from app.ingestion.registration import register_repository, request_indexing, resolve_target
 
 _LOCK_FILE_NAMES = {
     "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb", "poetry.lock",
@@ -274,6 +287,75 @@ def _print_report(report: dict[str, Any]) -> None:
             print(f"           {json.dumps(details)[:800]}")
 
 
+async def _index(args: argparse.Namespace) -> int:
+    from app.workers.dispatch import CeleryDispatcher
+    from app.workers.ingestion_worker import run_job
+
+    settings = get_settings()
+    target = await resolve_target(args.url, settings, branch=args.branch, subdirectory=args.subdir)
+    engine = create_engine(settings.database)
+    sessions = create_session_factory(engine)
+    try:
+        async with sessions() as session, session.begin():
+            repository, created = await register_repository(session, target)
+            job, job_created = await request_indexing(
+                session, repository, full=args.full, heartbeat_timeout_s=settings.worker.heartbeat_timeout_s
+            )
+            repository_id, job_id, kind = repository.id, job.id, job.kind
+        where = f"{target.metadata.full_name} @ {target.ref}"
+        if target.subdirectory:
+            where += f" /{target.subdirectory}"
+        print(f"{where}: repository {repository_id} ({'registered' if created else 'already registered'})")
+        print(f"job {job_id}: {kind} ({'queued' if job_created else 'already queued'})")
+        if args.inline:
+            await run_job(job_id, settings)
+        else:
+            await asyncio.to_thread(CeleryDispatcher().dispatch, job_id)
+            print("sent to the worker")
+            if not args.wait:
+                return 0
+            await _follow(sessions, job_id)
+        return await _print_job(sessions, job_id)
+    finally:
+        await engine.dispose()
+
+
+async def _follow(sessions: async_sessionmaker[AsyncSession], job_id: Any) -> None:
+    last, started, hinted = "", time.monotonic(), False
+    while True:
+        async with sessions() as session:
+            job = await crud.get_job(session, job_id)
+        line = f"  {job.status:<9} {job.stage:<9} {json.dumps(job.progress)}"
+        if line != last:
+            print(line, flush=True)
+            last = line
+        if job.status in (JobStatus.SUCCEEDED, JobStatus.FAILED):
+            return
+        if job.status == JobStatus.QUEUED and not hinted and time.monotonic() - started > 30:
+            hinted = True
+            print("  still queued after 30 s: is the worker running? (see README, 'Run the worker')", flush=True)
+        await asyncio.sleep(2)
+
+
+async def _print_job(sessions: async_sessionmaker[AsyncSession], job_id: Any) -> int:
+    async with sessions() as session:
+        job = await crud.get_job(session, job_id)
+        repository = await crud.get_repository(session, job.repository_id)
+    print(f"\njob {job.id}: {job.status} ({job.kind})")
+    if job.error:
+        print(f"  error [{job.error_code}]: {job.error}")
+    print(f"  files: {job.diff}")
+    stats = {k: v for k, v in (job.stats or {}).items() if k != "chunk_types"}
+    print(f"  stats: {stats}")
+    if job.stats.get("chunk_types"):
+        print(f"  chunk types indexed: {job.stats['chunk_types']}")
+    print(f"  timings (s): {job.timings}")
+    print(f"repository {repository.owner}/{repository.name} @ {repository.branch}: {repository.status}, "
+          f"commit {(repository.commit_sha or '-')[:12]}, {repository.file_count} files, "
+          f"{repository.chunk_count} chunks in {repository.collection_name}")
+    return 0 if job.status == JobStatus.SUCCEEDED else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m app.cli", description="RepoMind admin commands")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -282,6 +364,14 @@ def main(argv: list[str] | None = None) -> int:
     preview.add_argument("--branch", help="Branch, tag or commit SHA (overrides the URL's ref)")
     preview.add_argument("--subdir", help="Only ingest this subdirectory (overrides the URL's)")
     preview.add_argument("--report", type=Path, help="Write the full report as JSON")
+    index = sub.add_parser("index", help="Register a repository and index it (incrementally after the first run)")
+    index.add_argument("url")
+    index.add_argument("--branch", help="Branch, tag or commit SHA (overrides the URL's ref)")
+    index.add_argument("--subdir", help="Only index this subdirectory (overrides the URL's)")
+    index.add_argument("--full", action="store_true", help="Re-chunk and re-embed every file")
+    mode = index.add_mutually_exclusive_group()
+    mode.add_argument("--inline", action="store_true", help="Run the job in this process instead of the worker")
+    mode.add_argument("--wait", action="store_true", help="Send the job to the worker and follow it to the end")
     args = parser.parse_args(argv)
 
     # Repository text (emoji in commit messages, non-Latin READMEs) must not crash a
@@ -293,6 +383,8 @@ def main(argv: list[str] | None = None) -> int:
     settings = get_settings()
     configure_logging(settings.app.log_level, json=settings.app.log_json)
     try:
+        if args.command == "index":
+            return asyncio.run(_index(args))
         report = asyncio.run(_preview(args.url, args.branch, args.subdir))
     except AppError as exc:
         print(f"error [{exc.code}]: {exc.message}", file=sys.stderr)

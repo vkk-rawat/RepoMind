@@ -100,3 +100,24 @@ class IngestionLimitError(IngestionError):
 
     status_code = 422
     code = "ingestion_limit_exceeded"
+
+
+class ConfigurationError(AppError):
+    """A setting is missing or inconsistent (detected at startup or first use)."""
+
+    status_code = 500
+    code = "configuration_error"
+
+
+class EmbeddingError(UpstreamError):
+    code = "embedding_failed"
+
+
+class VectorStoreError(UpstreamError):
+    code = "vector_store_unavailable"
+
+
+class IndexMismatchError(ConflictError):
+    """A collection or repository was indexed with a different embedding model or encoder."""
+
+    code = "reindex_required"

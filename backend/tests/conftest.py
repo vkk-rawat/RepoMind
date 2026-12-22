@@ -7,7 +7,9 @@ import pytest
 from app.core.config import GitHubSettings, IngestionSettings
 
 # Settings prefixes read by the application. Tests must not pick up the developer's values.
-_APP_ENV_PREFIXES = ("APP_", "DATABASE_", "GITHUB_", "INGEST_", "CHUNK_")
+_APP_ENV_PREFIXES = (
+    "APP_", "DATABASE_", "GITHUB_", "INGEST_", "CHUNK_", "EMBEDDING_", "QDRANT_", "REDIS_", "WORKER_",
+)
 
 
 @pytest.fixture(autouse=True)

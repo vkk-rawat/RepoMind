@@ -1,8 +1,8 @@
 # Ingestion pipeline
 
-This document describes how RepoMind turns a GitHub URL into chunks with metadata and a
-code graph. Stages 1 to 8 are implemented. Embedding and indexing get their own sections
-here when they land in Phase 3.
+This document describes how RepoMind turns a GitHub URL into an indexed repository:
+chunks with metadata, dense and sparse vectors in Qdrant, and a code graph in PostgreSQL.
+Every stage runs inside a background job (section 12).
 
 ```
 GitHub URL
@@ -15,6 +15,10 @@ GitHub URL
   -> 6. Chunking                       app/ingestion/chunker.py
   -> 7. Chunk metadata                 app/ingestion/metadata.py
   -> 8. Code graph                     app/ingestion/graph.py
+  -> 9. Embedding                      app/embeddings/embedding_service.py
+  -> 10. Qdrant index                  app/vectorstore/qdrant_store.py, app/vectorstore/sparse.py
+  -> 11. Incremental indexing          app/ingestion/pipeline.py
+       12. Jobs and the worker         app/workers/, app/database/crud.py
 ```
 
 Repository content is untrusted throughout. Nothing from a checkout is ever executed:
@@ -291,9 +295,9 @@ requires, and more for filtering and display:
 
 `build_graph()` turns the parse results of every file into edges. Each run parses all
 files again, because a stored copy could go stale and parsing is cheap: 0.2 s for the 142
-parseable files of the evaluation repository. Graph building took 0.02 s. The edges go to
-the `code_edges` table, and definitions to `code_symbols`; the pipeline that writes them
-arrives in Phase 3.
+parseable files of the evaluation repository. Graph building took 0.02 s. At the end of
+each run the pipeline replaces the repository's rows in `code_edges` and `code_symbols`
+(section 11).
 
 | Edge | From | To |
 |---|---|---|
@@ -344,6 +348,174 @@ to `backend/app/crud.py` and `security.create_access_token` to
 `backend/app/core/security.py`. Through the `@/client` barrel, the frontend's
 `UsersService.createUser` resolves to its definition in `frontend/src/client/sdk.gen.ts`.
 
+## 9. Embedding
+
+`EmbeddingService` turns chunks into dense vectors with one of three providers, set by
+`EMBEDDING_PROVIDER`:
+
+| Provider | Runs | Through |
+|---|---|---|
+| `huggingface` (default, `BAAI/bge-small-en-v1.5`) | A local sentence-transformers model, loaded once per process | LlamaIndex `HuggingFaceEmbedding` |
+| `openai_compatible` | Any OpenAI-style `/embeddings` API (OpenAI, Together, Jina, vLLM, ...) | LlamaIndex `OpenAILikeEmbedding` |
+| `ollama` | An Ollama server | LlamaIndex `OllamaEmbedding` |
+
+**What gets embedded.** A short header, a blank line, then the chunk text. The header
+holds the path and language; then the symbol kind and name, or the heading path for
+documentation; and for a `function_part`, the signature of the definition it belongs to.
+The model's document prefix comes first when it has one (see `EMBEDDING_DOCUMENT_INSTRUCTION`).
+
+**Input length.** The service measures each input with the model's own tokenizer (local
+models) or with tiktoken `cl100k_base` (hosted providers, an approximation). An input
+longer than the window is cut at the window and its chunk is flagged
+`embedding_truncated`. BM25 and the stored text always keep the whole chunk.
+
+The window is narrower than the chunk target: bge-small reads 512 WordPiece tokens, and
+code produces about 1.5 times as many of those as `cl100k_base` tokens. On the evaluation
+repository, 163 of 544 chunks were truncated: 55 of 125 documentation sections, 54 of 165
+whole-file chunks, 9 of 10 sliding windows, but only 22 of 147 functions and 7 of 45
+classes. Phase 9 measures what this costs in retrieval and compares models with longer
+windows.
+
+**Batches and retries.** Inputs go to the model `EMBEDDING_BATCH_SIZE` at a time, with up
+to `EMBEDDING_CONCURRENCY` batches in flight for hosted providers. A hosted batch that
+fails with 408, 409, 425, 429, a 5xx status, a connection error or a timeout is retried
+with exponential backoff and jitter, honouring `Retry-After` up to 60 s, for at most
+`EMBEDDING_MAX_ATTEMPTS` attempts. Any other error, or the last attempt failing, fails the
+job with `embedding_failed`.
+
+**Cache.** Vectors are cached in Redis under the model's identity (provider, model,
+dimension) and the SHA-256 of the exact input, for 30 days by default. Unchanged text is
+never embedded twice, even across repositories or after a full reindex. If Redis fails,
+the service stops using the cache for 60 s and carries on without it.
+
+**Consistency.** At start the service embeds a probe text and checks its dimension
+against `EMBEDDING_DIMENSION`, when set. Queries (Phase 4) go through the same service
+with the model's query prefix. Qdrant's collection metadata (section 10) guarantees that
+a query is never compared with vectors from another model.
+
+## 10. Qdrant index
+
+Each embedding model has its own collection, which every repository indexed with that
+model shares: `<prefix>__<provider>__<model>__<dimension>`, for example
+`repomind__hf__baai-bge-small-en-v1-5__384`. A point holds:
+
+- `dense`: the chunk's embedding, cosine distance;
+- `bm25`: a sparse vector for lexical search, with Qdrant's IDF modifier;
+- the payload: the chunk metadata of section 7, the chunk `text`, and `embedding_truncated`.
+
+The point ID is the chunk ID, so writing an unchanged chunk again overwrites the same
+point and duplicates can't accumulate.
+
+**Collection metadata.** A collection records its embedding provider, model and
+dimension, the sparse encoder version and a schema version. Every use checks them, along
+with the vector layout. A mismatch raises `reindex_required` with the differing values,
+instead of mixing incompatible vectors.
+
+**Repository isolation.** `repository_id` has a keyword index with `is_tenant=true`, and
+HNSW is configured with `m=0, payload_m=16`. Qdrant then builds one graph per repository
+instead of one across all of them, and every read, count and delete filters on
+`repository_id`. Keyword indexes on `branch`, `file_path`, `dir_prefixes`,
+`programming_language`, `file_extension`, `chunk_type`, `symbol_name`, `symbols`,
+`file_category` and `file_tags`, and an integer index on `chunk_index`, serve the
+retrieval filters of Phase 4. Creating a payload index takes the server 0.5 to 1 s, so a
+new collection needs 8 to 15 s of setup, once per embedding model.
+
+**Sparse encoder** (`bm25-code-v1`). The tokenizer keeps each identifier whole and adds its
+snake_case and camelCase parts, so `get_user_by_id`, `getUserById` and "get user by id"
+share terms, while the exact identifier, a rarer term, scores highest. Paths and dotted
+names split into their segments. Terms are lowercased, never stemmed (`users` and
+`user` differ, as they do in code), and a short stopword list drops filler and question
+words. Each term hashes to a 32-bit index. A document's values are BM25 term-frequency
+weights (k1 1.2, b 0.75, average length 250 terms), with the chunk's path, symbol and
+heading terms added. A query weighs each distinct term 1, and Qdrant multiplies in the
+IDF at search time. IDF is computed over the whole collection, so other repositories
+indexed with the same model affect it slightly.
+
+## 11. Incremental indexing
+
+`IndexingPipeline.run()` indexes one job:
+
+1. **checkout, digest:** stages 3 and 4.
+2. **analyze:** load the embedding model, check or create the collection, parse every file
+   and build the graph (stages 5 and 8), then compare each file's SHA-256 with
+   `indexed_files`: added, modified, deleted and unchanged.
+3. **embed:** chunk the added and modified files (every file in a full run), then embed
+   and upsert their chunks 128 at a time.
+4. **prune:** delete the points of those files whose IDs aren't among the new ones, and
+   every point of a deleted file. A full run prunes the whole repository this way.
+5. **finalize:** one PostgreSQL transaction replaces the repository's files, symbols and
+   edges, and records the commit, statistics, overview (tree, digest summary, README
+   excerpt) and the job's result.
+6. If the repository moved to another collection, its points are deleted from the old one.
+
+A run is **full** when it is requested (`index --full`), or when the stored index can't be
+trusted:
+
+| Reason | When |
+|---|---|
+| `requested` | A full reindex was asked for |
+| `embedding_model_changed` | The embedding model changed since the last run |
+| `index_version_changed` | Chunking or payload logic changed (`INDEX_VERSION` in `pipeline.py`) |
+| `index_out_of_sync` | Qdrant's point count for the repository differs from the chunk counts in PostgreSQL, for example after the collection was deleted |
+
+**Upsert, then prune, then commit.** The specification asks to remove stale chunks before
+inserting their replacements. RepoMind inserts first on purpose. A run that fails
+halfway then leaves the previous version of every file searchable, instead of files with
+no chunks at all, and searches never see a file vanish mid-update. PostgreSQL still
+describes the previous state, so the next run finds the same files changed and finishes
+the work. Point IDs are deterministic, so whatever the failed run already wrote is
+overwritten, not duplicated.
+
+Measured on `fastapi/full-stack-fastapi-template` at `7578e89` (220 files, 544 chunks;
+bge-small on a laptop CPU):
+
+| Run | Files chunked | Embedded | Time |
+|---|---|---|---|
+| First index | 220 | 544 (no cache) | 86 s embedding at 6.4 chunks/s, 22 s for the other stages |
+| Sync, same commit | 0 | 0 | 8 s |
+| Full reindex | 220 | 0 (544 cache hits) | 19 s, 13 of them loading the model in a fresh process |
+
+## 12. Jobs and the worker
+
+Indexing always runs as a job: a row in `ingestion_jobs` with its kind (`initial`,
+`incremental`, `full_reindex`), status (`queued`, `running`, `succeeded`, `failed`),
+current stage, progress counters, per-stage timings, statistics and error. A Celery
+worker runs it with the task `repomind.index_repository`, whose task ID is the job ID.
+
+**One job per repository.** A partial unique index allows one queued or running job per
+repository. Asking to index a repository that has a queued job returns that job, turned
+into a full reindex if one was asked for. Asking while a job runs is refused with a
+conflict.
+
+**Lease.** A worker claims a job with one atomic update that sets a new `run_token`. Only a
+queued job can be claimed, or a running job whose heartbeat is older than
+`WORKER_HEARTBEAT_TIMEOUT_S` (300 s). The worker renews the heartbeat every 60 s and at
+every stage and batch, and each renewal checks the token. A worker that lost its lease
+stops without writing anything more. A task delivered twice therefore runs once, and the
+job of a worker that died is taken over by the next delivery or failed as `job_abandoned`
+the next time someone asks to index the repository.
+
+**Delivery and limits.** Tasks are acknowledged late and re-queued when a worker is lost,
+one at a time per worker process. A job that runs longer than
+`WORKER_JOB_SOFT_TIME_LIMIT_S` (an hour) fails with `job_timeout`; the pipeline enforces
+this itself. Celery's hard limit, `WORKER_JOB_TIME_LIMIT_S`, applies only with the
+default prefork pool.
+
+**Failure.** A failed job records its error code, message and stage. A repository that was
+indexed before stays `ready` with its previous index and reports the error in
+`last_error`. One that never finished indexing becomes `failed`.
+
+Start a worker from `backend/`:
+
+```
+# Linux and macOS
+uv run celery -A app.workers.celery_app worker --loglevel INFO --concurrency 2
+# Windows, where Celery's prefork pool doesn't work
+uv run celery -A app.workers.celery_app worker --loglevel INFO --pool threads --concurrency 1
+```
+
+Each worker process loads the local embedding model once and keeps it.
+
 ## Verifying a repository
 
 ```
@@ -364,3 +536,17 @@ percentiles) and the code graph, then runs seven checks:
 7. every chunk fits the maximum unless it is a single line.
 
 It exits with 0 when all checks pass, 1 when one fails, and 2 on errors such as a rate limit.
+
+## Indexing a repository
+
+```
+cd backend
+uv run python -m app.cli index https://github.com/owner/repo [--branch REF] [--subdir PATH] [--full] [--wait | --inline]
+```
+
+`index` registers the repository, or finds it when it was registered before, and creates
+a job. By default it sends the job to the worker and returns. `--wait` follows the job's
+stage and progress until it ends. `--inline` runs the job in the CLI process, with no
+worker. `--full` asks for a full reindex. With `--wait` or `--inline` it prints the
+file diff, statistics and timings, and exits with 0 when the job succeeded and 1 when it
+failed.

@@ -44,7 +44,6 @@ class ChunkType(StrEnum):
     FUNCTION_PART = "function_part"
     SECTION = "section"
     WINDOW = "window"
-    REPOSITORY_OVERVIEW = "repository_overview"
 
 
 _SYMBOL_CHUNK_TYPES: dict[SymbolKind, ChunkType] = {

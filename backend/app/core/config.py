@@ -90,7 +90,7 @@ class AppSettings(BaseSettings):
 class DatabaseSettings(BaseSettings):
     model_config = _settings_config("DATABASE_")
 
-    url: str = "postgresql+asyncpg://repomind:repomind@localhost:5432/repomind"
+    url: str = "postgresql+asyncpg://repomind:repomind@127.0.0.1:5432/repomind"
     echo: bool = False
     pool_size: int = 5
     max_overflow: int = 10
@@ -164,6 +164,76 @@ class ChunkingSettings(BaseSettings):
         return self
 
 
+EmbeddingProvider = Literal["huggingface", "openai_compatible", "ollama"]
+
+
+class EmbeddingSettings(BaseSettings):
+    model_config = _settings_config("EMBEDDING_")
+
+    # huggingface: a local sentence-transformers model. openai_compatible: any OpenAI-style
+    # /embeddings API (OpenAI, Together, Jina, vLLM, ...). ollama: an Ollama server.
+    provider: EmbeddingProvider = "huggingface"
+    model: str = "BAAI/bge-small-en-v1.5"
+    # Vector size. Detected from the model when unset; must match the model when set.
+    # OpenAI text-embedding-3 models can be shortened by setting it.
+    dimension: int | None = Field(default=None, ge=1)
+    # openai_compatible: API base URL (https://api.openai.com/v1). ollama: server URL.
+    base_url: str | None = None
+    api_key: SecretStr | None = None
+    # Longest input in model tokens; longer chunks are embedded truncated (and flagged).
+    # Unset: the model's own limit for huggingface, 8191 for openai_compatible and 2048 for
+    # ollama. Hosted providers are measured with tiktoken cl100k, an approximation for
+    # non-OpenAI models: leave a margin below the provider's real limit.
+    max_input_tokens: int | None = Field(default=None, ge=16)
+    batch_size: int = Field(default=32, ge=1)
+    # Batches in flight at once. Raise it for hosted providers; a local model gains nothing.
+    concurrency: int = Field(default=1, ge=1, le=16)
+    # Prefixes for queries and for indexed text. Unset: the model's documented prefixes
+    # (BGE, E5, nomic-embed-text, mxbai-embed-large), else none. An empty string disables.
+    # Changing the document prefix requires a full reindex.
+    query_instruction: str | None = None
+    document_instruction: str | None = None
+    device: str = "cpu"
+    request_timeout_s: float = 60.0
+    # Attempts per batch for hosted providers, including the first; backoff doubles.
+    max_attempts: int = Field(default=5, ge=1)
+    retry_backoff_base_s: float = 1.0
+    # Embeddings are cached in Redis by model and text.
+    cache_enabled: bool = True
+    cache_ttl_s: int = 30 * 24 * 3600
+
+
+class QdrantSettings(BaseSettings):
+    model_config = _settings_config("QDRANT_")
+
+    url: str = "http://127.0.0.1:6333"
+    api_key: SecretStr | None = None
+    # Collections are named <prefix>__<provider>__<model>__<dimension>.
+    collection_prefix: str = Field(default="repomind", pattern=r"^[a-z0-9][a-z0-9_-]{0,40}$")
+    timeout_s: int = 30
+    upsert_batch_size: int = Field(default=128, ge=1)
+    # Keep dense vectors on disk (memory-mapped) instead of in RAM, for large collections.
+    on_disk: bool = False
+
+
+class RedisSettings(BaseSettings):
+    model_config = _settings_config("REDIS_")
+
+    # The embedding cache. Also the Celery broker unless WORKER_BROKER_URL is set.
+    url: str = "redis://127.0.0.1:6379/0"
+
+
+class WorkerSettings(BaseSettings):
+    model_config = _settings_config("WORKER_")
+
+    broker_url: str | None = None
+    # A job that runs longer is stopped: soft limit first (clean failure), then hard.
+    job_soft_time_limit_s: int = 3600
+    job_time_limit_s: int = 3900
+    # A running job whose heartbeat is older than this is considered abandoned.
+    heartbeat_timeout_s: int = 300
+
+
 class Settings(BaseSettings):
     model_config = _settings_config("")
 
@@ -172,6 +242,10 @@ class Settings(BaseSettings):
     github: GitHubSettings = Field(default_factory=GitHubSettings)
     ingestion: IngestionSettings = Field(default_factory=IngestionSettings)
     chunking: ChunkingSettings = Field(default_factory=ChunkingSettings)
+    embedding: EmbeddingSettings = Field(default_factory=EmbeddingSettings)
+    qdrant: QdrantSettings = Field(default_factory=QdrantSettings)
+    redis: RedisSettings = Field(default_factory=RedisSettings)
+    worker: WorkerSettings = Field(default_factory=WorkerSettings)
 
 
 @lru_cache

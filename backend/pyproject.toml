@@ -77,6 +77,10 @@ testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 addopts = "-ra -m 'not network and not llm and not slow'"
+filterwarnings = [
+    # Qdrant's in-process mode, used by tests, ignores payload indexes; the server builds them.
+    "ignore:Payload indexes have no effect in the local Qdrant:UserWarning",
+]
 markers = [
     "integration: needs PostgreSQL, Redis or a Qdrant server (skipped when unavailable)",
     "network: talks to GitHub over the internet",

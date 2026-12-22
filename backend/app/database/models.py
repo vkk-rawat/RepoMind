@@ -93,6 +93,11 @@ class Repository(Base):
     readme_path: Mapped[str | None] = mapped_column(Text)
     readme_excerpt: Mapped[str | None] = mapped_column(Text)
     last_error: Mapped[str | None] = mapped_column(Text)
+    # Where the chunks are and what made them: queries must embed with the same model, and
+    # a change of collection or index version makes the next sync a full reindex.
+    collection_name: Mapped[str | None] = mapped_column(String(255))
+    embedding_model: Mapped[str | None] = mapped_column(String(255))
+    index_version: Mapped[int | None] = mapped_column(Integer)
 
     created_at: Mapped[datetime] = _now_column()
     updated_at: Mapped[datetime] = _now_column(onupdate=func.now())
@@ -101,6 +106,13 @@ class Repository(Base):
 
 class IngestionJob(Base):
     __tablename__ = "ingestion_jobs"
+    __table_args__ = (
+        # At most one queued or running job per repository.
+        Index(
+            "uq_ingestion_jobs_active_repository", "repository_id", unique=True,
+            postgresql_where=text("status IN ('queued', 'running')"),
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
     repository_id: Mapped[uuid.UUID] = mapped_column(
@@ -120,6 +132,9 @@ class IngestionJob(Base):
     error_code: Mapped[str | None] = mapped_column(String(64))
     celery_task_id: Mapped[str | None] = mapped_column(String(255))
     request_id: Mapped[str | None] = mapped_column(String(64))
+    # Lease of the worker running the job: set when it claims the job, checked by every
+    # heartbeat and by the final commit, so a run that lost its lease can't overwrite another.
+    run_token: Mapped[uuid.UUID | None] = mapped_column()
 
     created_at: Mapped[datetime] = _now_column()
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

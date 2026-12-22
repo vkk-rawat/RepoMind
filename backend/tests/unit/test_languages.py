@@ -51,7 +51,13 @@ def test_detect_language(path: str, language: str) -> None:
         ("README.md", FileCategory.DOCS),
         ("docs/architecture.rst", FileCategory.DOCS),
         ("LICENSE", FileCategory.DOCS),
+        ("LICENSE.apache", FileCategory.DOCS),
+        ("SECURITY.md", FileCategory.DOCS),
         ("CHANGELOG.md", FileCategory.DOCS),
+        # Code that happens to share a name with a doc file is still code.
+        ("backend/app/core/security.py", FileCategory.SOURCE),
+        ("src/history.ts", FileCategory.SOURCE),
+        ("lib/license.rs", FileCategory.SOURCE),
         ("package.json", FileCategory.MANIFEST),
         ("backend/pyproject.toml", FileCategory.MANIFEST),
         ("requirements-dev.txt", FileCategory.MANIFEST),
